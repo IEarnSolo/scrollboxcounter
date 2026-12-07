@@ -6,6 +6,8 @@ import net.runelite.api.*;
 import net.runelite.client.game.ItemManager;
 
 import javax.inject.Inject;
+import java.util.EnumMap;
+import java.util.Map;
 
 @Slf4j
 public class ClueCounter
@@ -29,9 +31,21 @@ public class ClueCounter
 
     public ClueCounts getClueCounts(ClueTier tier, ItemContainer container)
     {
-        int scrollBoxCount = 0;
-        boolean hasClueScroll = false;
-        boolean hasChallengeScroll = false;
+        return getClueCounts(container).get(tier);
+    }
+
+    public Map<ClueTier, ClueCounts> getClueCounts(ItemContainer container)
+    {
+        EnumMap<ClueTier, Integer> scrollBoxCounts = new EnumMap<>(ClueTier.class);
+        EnumMap<ClueTier, Boolean> clueScrolls = new EnumMap<>(ClueTier.class);
+        EnumMap<ClueTier, Boolean> challengeScrolls = new EnumMap<>(ClueTier.class);
+
+        for (ClueTier tier : ClueTier.values())
+        {
+            scrollBoxCounts.put(tier, 0);
+            clueScrolls.put(tier, false);
+            challengeScrolls.put(tier, false);
+        }
 
         if (container != null)
         {
@@ -41,7 +55,7 @@ public class ClueCounter
                     continue;
 
                 ClueTier itemTier = ClueUtils.getClueTier(client, item.getId());
-                if (itemTier != tier)
+                if (itemTier == null)
                     continue;
 
                 ItemComposition itemDef = client.getItemDefinition(item.getId());
@@ -52,19 +66,28 @@ public class ClueCounter
 
                 if (name.startsWith("scroll box ("))
                 {
-                    scrollBoxCount += item.getQuantity();
+                    scrollBoxCounts.merge(itemTier, item.getQuantity(), Integer::sum);
                 }
                 else if (name.startsWith("clue scroll ("))
                 {
-                    hasClueScroll = true;
+                    clueScrolls.put(itemTier, true);
                 }
                 else if (name.startsWith("challenge scroll ("))
                 {
-                    hasChallengeScroll = true;
+                    challengeScrolls.put(itemTier, true);
                 }
             }
         }
 
-        return new ClueCounts(scrollBoxCount, hasClueScroll, hasChallengeScroll);
+        EnumMap<ClueTier, ClueCounts> counts = new EnumMap<>(ClueTier.class);
+        for (ClueTier tier : ClueTier.values())
+        {
+            counts.put(tier, new ClueCounts(
+                    scrollBoxCounts.get(tier),
+                    clueScrolls.get(tier),
+                    challengeScrolls.get(tier)
+            ));
+        }
+        return counts;
     }
 }

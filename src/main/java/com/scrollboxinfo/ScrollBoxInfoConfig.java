@@ -61,6 +61,13 @@ public interface ScrollBoxInfoConfig extends Config
 	)
 	String menuOption = "menuOption";
 
+	@ConfigSection(
+			name = "Settings storage",
+			description = "Choose whether settings follow your RuneLite profile or your logged-in OSRS account",
+			position = 500
+	)
+	String settingsStorage = "settingsStorage";
+
 	// ===== Tooltip overlay =====
 
 	@ConfigItem(
@@ -395,6 +402,39 @@ public interface ScrollBoxInfoConfig extends Config
 	{
 		return true;
 	}
+
+	// ===== Settings storage =====
+
+	@ConfigItem(
+			keyName = "saveSettingsToOsrsAccount",
+			name = "Save settings to OSRS account",
+			description = "Save plugin settings separately for each OSRS account and world type. If saved settings already exist for that account, you’ll choose which settings to keep.",
+			position = 501,
+			section = settingsStorage
+	)
+	default boolean saveSettingsToOsrsAccount()
+	{
+		return false;
+	}
+
+	@ConfigItem(
+			keyName = "accountSettingsActivationPending",
+			name = "accountSettingsActivationPending",
+			description = "",
+			hidden = true
+	)
+	default boolean accountSettingsActivationPending()
+	{
+		return false;
+	}
+
+	@ConfigItem(
+			keyName = "accountSettingsActivationPending",
+			name = "",
+			description = "",
+			hidden = true
+	)
+	void setAccountSettingsActivationPending(boolean pending);
 
 	@ConfigItem(
 			keyName = "lastSeenChangelogVersion",

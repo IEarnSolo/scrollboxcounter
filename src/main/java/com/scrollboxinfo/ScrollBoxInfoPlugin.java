@@ -14,6 +14,7 @@ import net.runelite.api.events.*;
 import net.runelite.api.widgets.ComponentID;
 import net.runelite.api.widgets.Widget;
 import net.runelite.client.callback.ClientThread;
+import net.runelite.client.config.ConfigItem;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ClientShutdown;
@@ -22,16 +23,29 @@ import net.runelite.client.events.ProfileChanged;
 import net.runelite.client.game.ItemManager;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.ui.components.ColorJButton;
 import net.runelite.client.ui.overlay.OverlayManager;
-import net.runelite.api.InventoryID;
+import net.runelite.api.gameval.InventoryID;
+import net.runelite.client.ui.overlay.infobox.InfoBox;
 import net.runelite.client.ui.overlay.infobox.InfoBoxManager;
+import net.runelite.client.util.ColorUtil;
 
+import javax.swing.*;
+import javax.swing.border.EmptyBorder;
+import java.awt.BorderLayout;
+import java.awt.Component;
+import java.awt.Container;
+import java.awt.Dimension;
+import java.awt.FlowLayout;
+import java.awt.Window;
 import java.awt.image.BufferedImage;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.util.Deque;
 import java.util.*;
 
 @Slf4j
@@ -76,10 +90,12 @@ public class ScrollBoxInfoPlugin extends Plugin
 	private boolean depositBoxWasOpenLastTick = false;
 	private long lastAccountHash = -1;
 	private String lastWorldBucket = "";
-	private static final String PLUGIN_VERSION = "1.3.0";
+	private static final String PLUGIN_VERSION = "1.3.1";
 	private static final String CHANGELOG_RESOURCE = "/changelog.md";
 	private boolean changelogShownThisSession = false;
 	private static final String IGNORE_CONFIG_KEY = "lastSeenChangelogVersion";
+	private static final String ACCOUNT_SETTINGS_CONFIG_KEY = "saveSettingsToOsrsAccount";
+	private static final String ACCOUNT_SETTINGS_PENDING_KEY = "accountSettingsActivationPending";
 	private final Map<ClueTier, Integer> previousInventoryScrollBoxCount = new HashMap<>();
 	private final Map<ClueTier, Boolean> previousInventoryClueScrollState = new HashMap<>();
 	private final Map<ClueTier, Boolean> previousInventoryChallengeScrollState = new HashMap<>();
@@ -90,6 +106,15 @@ public class ScrollBoxInfoPlugin extends Plugin
 	private final Map<ClueTier, StackLimitInfoBox> stackInfoBoxes = new HashMap<>();
 	private final Map<ClueTier, Integer> recentlyDropped = new EnumMap<>(ClueTier.class);
 	private final Map<ClueTier, Integer> recentlyPickedUp = new EnumMap<>(ClueTier.class);
+	private final Map<ClueTier, Boolean> bankScrollFlags = new EnumMap<>(ClueTier.class);
+	private boolean inventorySnapshotInitialized;
+	private boolean bankSnapshotInitialized;
+	private boolean restoringAccountSettings;
+	private volatile boolean accountSettingsChoiceOpen;
+	private long activeRuneLiteProfileId = -1;
+	private final Object lifecycleLock = new Object();
+	private volatile boolean pluginActive;
+	private volatile long lifecycleGeneration;
 	private static final Set<WorldType> SPECIAL_WORLD_TYPES = EnumSet.of(
 			WorldType.QUEST_SPEEDRUNNING,
 			WorldType.TOURNAMENT_WORLD,
@@ -97,28 +122,49 @@ public class ScrollBoxInfoPlugin extends Plugin
 			WorldType.DEADMAN
 	);
 
-	private void checkAndDisplayInfobox(ClueTier tier, int count, int cap) {
-		if (!config.showFullStackInfobox() || !isTierInfoboxEnabled(tier)) {
-			StackLimitInfoBox box = stackInfoBoxes.remove(tier);
-			if (box != null) {
+	private void checkAndDisplayInfobox(ClueTier tier, int count, int cap)
+	{
+		synchronized (lifecycleLock)
+		{
+			if (!pluginActive)
+			{
+				log.debug("Skipping {} infobox update because the plugin is inactive: count={}, cap={}", tier, count, cap);
+				return;
+			}
+
+			if (!config.showFullStackInfobox() || !isTierInfoboxEnabled(tier))
+			{
+				StackLimitInfoBox box = stackInfoBoxes.remove(tier);
+				if (box != null)
+				{
+					log.debug("Removing {} full-stack infobox because it is disabled", tier);
+					infoBoxManager.removeInfoBox(box);
+				}
+				return;
+			}
+
+			StackLimitInfoBox box = stackInfoBoxes.get(tier);
+
+			if (count >= cap)
+			{
+				if (box == null)
+				{
+					int clueItemId = clueUtils.getClueItemId(tier);
+					BufferedImage image = itemManager.getImage(clueItemId);
+					box = new StackLimitInfoBox(image, this, tier, count);
+					infoBoxManager.addInfoBox(box);
+					stackInfoBoxes.put(tier, box);
+					log.debug("Added {} full-stack infobox: count={}, cap={}, lifecycleGeneration={}",
+							tier, count, cap, lifecycleGeneration);
+				}
+			}
+			else if (box != null)
+			{
 				infoBoxManager.removeInfoBox(box);
+				stackInfoBoxes.remove(tier);
+				log.debug("Removed {} full-stack infobox because the stack is no longer full: count={}, cap={}",
+						tier, count, cap);
 			}
-			return;
-		}
-
-		StackLimitInfoBox box = stackInfoBoxes.get(tier);
-
-		if (count >= cap) {
-			if (box == null) {
-				int clueItemId = clueUtils.getClueItemId(tier);
-				BufferedImage image = itemManager.getImage(clueItemId);
-				box = new StackLimitInfoBox(image, this, tier, count);
-				infoBoxManager.addInfoBox(box);
-				stackInfoBoxes.put(tier, box);
-			}
-		} else if (box != null) {
-			infoBoxManager.removeInfoBox(box);
-			stackInfoBoxes.remove(tier);
 		}
 	}
 
@@ -163,17 +209,74 @@ public class ScrollBoxInfoPlugin extends Plugin
 
 	private void removeAllInfoboxes()
 	{
-		if (stackInfoBoxes != null && !stackInfoBoxes.isEmpty())
+		synchronized (lifecycleLock)
 		{
-			for (StackLimitInfoBox box : stackInfoBoxes.values())
+			List<InfoBox> ownedInfoBoxes = new ArrayList<>();
+			for (InfoBox infoBox : infoBoxManager.getInfoBoxes())
 			{
-				if (box != null)
+				if (infoBox instanceof StackLimitInfoBox)
 				{
-					infoBoxManager.removeInfoBox(box);
+					ownedInfoBoxes.add(infoBox);
 				}
 			}
+
+			for (InfoBox infoBox : ownedInfoBoxes)
+			{
+				infoBoxManager.removeInfoBox(infoBox);
+			}
+
 			stackInfoBoxes.clear();
+			log.debug("Removed {} plugin-owned infobox(es) and cleared local infobox state", ownedInfoBoxes.size());
 		}
+	}
+
+	private void invokeLaterForCurrentLifecycle(String reason, Runnable task)
+	{
+		final long scheduledGeneration = lifecycleGeneration;
+		log.debug("Queueing client-thread task '{}' for lifecycle generation {}", reason, scheduledGeneration);
+
+		clientThread.invokeLater(() ->
+		{
+			synchronized (lifecycleLock)
+			{
+				if (!pluginActive || scheduledGeneration != lifecycleGeneration)
+				{
+					log.debug("Skipping stale client-thread task '{}': pluginActive={}, scheduledGeneration={}, currentGeneration={}",
+							reason, pluginActive, scheduledGeneration, lifecycleGeneration);
+					return;
+				}
+
+				log.debug("Running client-thread task '{}' for lifecycle generation {}", reason, scheduledGeneration);
+				task.run();
+			}
+		});
+	}
+
+	private void refreshInfoboxesNow(String reason)
+	{
+		log.debug("Refreshing all full-stack infoboxes: reason='{}', lifecycleGeneration={}", reason, lifecycleGeneration);
+		for (ClueTier tier : ClueTier.values())
+		{
+			int count = clueCounter.getClueCounts(tier);
+			int cap = StackLimitCalculator.getStackLimit(tier, client);
+			checkAndDisplayInfobox(tier, count, cap);
+		}
+	}
+
+	private void queueInfoboxRefresh(String reason, boolean reloadCounts)
+	{
+		removeAllInfoboxes();
+		invokeLaterForCurrentLifecycle("infobox refresh: " + reason, () ->
+		{
+			if (reloadCounts)
+			{
+				log.debug("Reloading persisted clue counts before infobox refresh: reason='{}'", reason);
+				loadBankCountsFromConfig();
+				loadTotalCountsFromConfig();
+				loadBankScrollFlagsFromConfig();
+			}
+			refreshInfoboxesNow(reason);
+		});
 	}
 
 	private String getWorldBucket()
@@ -204,10 +307,18 @@ public class ScrollBoxInfoPlugin extends Plugin
 		return "hasScrollInBank_" + getWorldBucket() + "_" + tier.name();
 	}
 
-	private void saveTotalCountToConfig(ClueTier tier, int total)
+	private boolean updateTotalCount(ClueTier tier, int total, String reason)
 	{
+		int previous = clueCountStorage.getCount(tier);
+		if (previous == total)
+		{
+			return false;
+		}
+
+		clueCountStorage.setCount(tier, total);
 		configManager.setRSProfileConfiguration("scrollboxinfo", totalKey(tier), total);
-		log.debug("Saving total count key = {} -> {}", totalKey(tier), total);
+		log.debug("Updated {} total clue count: {} -> {}; reason='{}'", tier, previous, total, reason);
+		return true;
 	}
 
 	private void loadTotalCountsFromConfig()
@@ -228,10 +339,18 @@ public class ScrollBoxInfoPlugin extends Plugin
 		}
 	}
 
-	private void saveBankCountToConfig(ClueTier tier, int bankCount)
+	private boolean updateBankCount(ClueTier tier, int bankCount, String reason)
 	{
+		int previous = clueCountStorage.getBankCount(tier);
+		if (previous == bankCount)
+		{
+			return false;
+		}
+
+		clueCountStorage.setBankCount(tier, bankCount);
 		configManager.setRSProfileConfiguration("scrollboxinfo", bankKey(tier), bankCount);
-		log.debug("Saving bank count key = {} -> {}", bankKey(tier), bankCount);
+		log.debug("Updated {} bank clue count: {} -> {}; reason='{}'", tier, previous, bankCount, reason);
+		return true;
 	}
 
 	private void loadBankCountsFromConfig()
@@ -252,17 +371,55 @@ public class ScrollBoxInfoPlugin extends Plugin
 		}
 	}
 
-	private void saveBankScrollFlagToConfig(ClueTier tier, boolean value)
+	private void loadBankScrollFlagsFromConfig()
 	{
-		configManager.setRSProfileConfiguration("scrollboxinfo", bankFlagKey(tier), value);
-		log.debug("Saving bank scroll flag key = {} -> {}", bankFlagKey(tier), value);
+		bankScrollFlags.clear();
+		for (ClueTier tier : ClueTier.values())
+		{
+			Boolean stored = configManager.getRSProfileConfiguration("scrollboxinfo", bankFlagKey(tier), Boolean.class);
+			boolean value = Boolean.TRUE.equals(stored);
+			bankScrollFlags.put(tier, value);
+			log.debug("Loaded {} bank scroll flag: {}", tier, value);
+		}
 	}
 
-	private boolean loadBankScrollFlagFromConfig(ClueTier tier)
+	private boolean updateBankScrollFlag(ClueTier tier, boolean value, String reason)
 	{
-		Boolean stored = configManager.getRSProfileConfiguration("scrollboxinfo", bankFlagKey(tier), Boolean.class);
-		log.debug("Loading bank scroll flag key = {} -> {}", bankFlagKey(tier), stored);
-		return Boolean.TRUE.equals(stored);
+		boolean initialized = bankScrollFlags.containsKey(tier);
+		boolean previous = bankScrollFlags.getOrDefault(tier, false);
+		if (initialized && previous == value)
+		{
+			return false;
+		}
+
+		bankScrollFlags.put(tier, value);
+		configManager.setRSProfileConfiguration("scrollboxinfo", bankFlagKey(tier), value);
+		if (initialized)
+		{
+			log.debug("Updated {} bank scroll flag: {} -> {}; reason='{}'", tier, previous, value, reason);
+		}
+		else
+		{
+			log.debug("Initialized {} bank scroll flag to {}; reason='{}'", tier, value, reason);
+		}
+		return true;
+	}
+
+	private void resetContainerSnapshots(String reason)
+	{
+		inventorySnapshotInitialized = false;
+		bankSnapshotInitialized = false;
+		previousInventoryScrollBoxCount.clear();
+		previousInventoryClueScrollState.clear();
+		previousInventoryChallengeScrollState.clear();
+		previousBankScrollBoxCount.clear();
+		previousBankClueScrollState.clear();
+		previousBankChallengeScrollState.clear();
+		previousTotalClueCounts.clear();
+		bankScrollFlags.clear();
+		recentlyPickedUp.clear();
+		recentlyDropped.clear();
+		log.debug("Reset clue container snapshots: reason='{}'", reason);
 	}
 
 	private void showChangelogIfNeeded()
@@ -389,6 +546,19 @@ public class ScrollBoxInfoPlugin extends Plugin
 
 	private void saveCurrentSettingsForWorld(long accountHash, String worldBucket, String changedKey)
 	{
+		if (!config.saveSettingsToOsrsAccount())
+		{
+			log.debug("Account-based settings are disabled; RuneLite profile settings remain authoritative");
+			return;
+		}
+
+		if (config.accountSettingsActivationPending())
+		{
+			log.debug("Account-settings activation is awaiting a choice; skipping snapshot save for account={} and worldBucket='{}'",
+					accountHash, worldBucket);
+			return;
+		}
+
 		if (accountHash == -1 || worldBucket == null || worldBucket.isEmpty())
 		{
 			log.debug("saveCurrentSettingsForWorld called but no valid account/world state (accountHash={}, worldBucket='{}') - skipping save",
@@ -397,21 +567,19 @@ public class ScrollBoxInfoPlugin extends Plugin
 		}
 
 		final String group = "scrollboxinfo";
-		final String prefix = group + ".";
-
 		// If a single key changed, only save that one (unless it's the ignored key)
 		if (changedKey != null)
 		{
-			if (IGNORE_CONFIG_KEY.equals(changedKey))
+			if (isAccountSnapshotExcludedKey(changedKey))
 			{
 				log.debug("Skipping RS-profile save for ignored key '{}'", changedKey);
 				return;
 			}
 
-			String value = configManager.getConfiguration(group, changedKey);
+			Object value = getCurrentSettingValue(changedKey);
 			if (value == null)
 			{
-				log.debug("SKIP saving changed key '{}': no stored value (group='{}')", changedKey, group);
+				log.debug("SKIP saving changed key '{}': no readable config value", changedKey);
 				return;
 			}
 
@@ -421,35 +589,28 @@ public class ScrollBoxInfoPlugin extends Plugin
 			return;
 		}
 
-		// Save all keys (old behavior) except the ignored one
-		List<String> allFullKeys = configManager.getConfigurationKeys(group);
-		if (allFullKeys == null || allFullKeys.isEmpty())
-		{
-			log.debug("No config keys found for group '{}' to snapshot for worldBucket={}", group, worldBucket);
-			return;
-		}
-
 		int saved = 0;
 		log.debug("=== BEGIN SAVING SETTINGS for worldBucket='{}' (accountHash={}) ===", worldBucket, accountHash);
 
-		for (String fullKey : allFullKeys)
+		for (Method method : ScrollBoxInfoConfig.class.getMethods())
 		{
-			String key = fullKey;
-			if (fullKey.startsWith(prefix))
+			ConfigItem item = method.getAnnotation(ConfigItem.class);
+			if (item == null || method.getParameterCount() != 0)
 			{
-				key = fullKey.substring(prefix.length());
+				continue;
 			}
 
-			if (IGNORE_CONFIG_KEY.equals(key))
+			String key = item.keyName();
+			if (isAccountSnapshotExcludedKey(key))
 			{
 				log.debug("Skipping ignored key '{}' while saving snapshot", key);
 				continue;
 			}
 
-			String value = configManager.getConfiguration(group, key);
+			Object value = getCurrentSettingValue(method, key);
 			if (value == null)
 			{
-				log.debug("SKIP: '{}' has no stored value.", key);
+				log.debug("SKIP: '{}' has no readable config value.", key);
 				continue;
 			}
 
@@ -462,45 +623,504 @@ public class ScrollBoxInfoPlugin extends Plugin
 		log.debug("=== END SAVING SETTINGS for worldBucket='{}' - {} keys saved. ===", worldBucket, saved);
 	}
 
-	private void loadSettingsForWorld(long accountHash, String worldBucket)
+	private Object getCurrentSettingValue(String key)
 	{
-		List<String> allFullKeys = configManager.getConfigurationKeys("scrollboxinfo");
-		if (allFullKeys == null || allFullKeys.isEmpty())
+		for (Method method : ScrollBoxInfoConfig.class.getMethods())
 		{
-			log.debug("No config keys found for group scrollboxinfo to restore for worldBucket={}", worldBucket);
-			return;
+			ConfigItem item = method.getAnnotation(ConfigItem.class);
+			if (item != null && method.getParameterCount() == 0 && item.keyName().equals(key))
+			{
+				return getCurrentSettingValue(method, key);
+			}
 		}
 
-		final String prefix = "scrollboxinfo.";
-		int restored = 0;
+		log.debug("No config getter found for key '{}'", key);
+		return null;
+	}
 
-		log.debug("=== BEGIN LOADING SETTINGS for worldBucket='{}' (accountHash={}) ===", worldBucket, accountHash);
+	private boolean isAccountSnapshotExcludedKey(String key)
+	{
+		return IGNORE_CONFIG_KEY.equals(key)
+				|| ACCOUNT_SETTINGS_CONFIG_KEY.equals(key)
+				|| ACCOUNT_SETTINGS_PENDING_KEY.equals(key);
+	}
 
-		for (String fullKey : allFullKeys)
+	private Object getCurrentSettingValue(Method method, String key)
+	{
+		try
 		{
-			String key = fullKey;
-			if (fullKey.startsWith(prefix))
+			return method.invoke(config);
+		}
+		catch (ReflectiveOperationException ex)
+		{
+			log.warn("Unable to read current config value for key '{}'", key, ex);
+			return null;
+		}
+	}
+
+	private boolean hasAccountSettingsSnapshot(String worldBucket)
+	{
+		for (Method method : ScrollBoxInfoConfig.class.getMethods())
+		{
+			ConfigItem item = method.getAnnotation(ConfigItem.class);
+			if (item == null || method.getParameterCount() != 0)
 			{
-				key = fullKey.substring(prefix.length());
+				continue;
 			}
 
-			if (IGNORE_CONFIG_KEY.equals(key))
+			String key = item.keyName();
+			if (isAccountSnapshotExcludedKey(key))
 			{
-				log.debug("Skipping ignored key '{}' while loading snapshot", key);
 				continue;
 			}
 
 			String compositeKey = "settings_" + worldBucket + "_" + key;
-			String storedValue = configManager.getRSProfileConfiguration("scrollboxinfo", compositeKey, String.class);
-			if (storedValue == null)
+			if (configManager.getRSProfileConfiguration("scrollboxinfo", compositeKey) != null)
 			{
-				log.debug("NO SNAPSHOT for '{}'", compositeKey);
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	private boolean accountSettingsSnapshotDiffers(String worldBucket)
+	{
+		for (Method method : ScrollBoxInfoConfig.class.getMethods())
+		{
+			ConfigItem item = method.getAnnotation(ConfigItem.class);
+			if (item == null || method.getParameterCount() != 0)
+			{
 				continue;
 			}
 
-			configManager.setConfiguration("scrollboxinfo", key, storedValue);
-			log.debug("Restored [{}] = '{}' from '{}'", key, storedValue, compositeKey);
-			restored++;
+			String key = item.keyName();
+			if (isAccountSnapshotExcludedKey(key))
+			{
+				continue;
+			}
+
+			String compositeKey = "settings_" + worldBucket + "_" + key;
+			if (configManager.getRSProfileConfiguration("scrollboxinfo", compositeKey) == null)
+			{
+				continue;
+			}
+
+			Object currentValue = getCurrentSettingValue(method, key);
+			Object accountValue = configManager.getRSProfileConfiguration(
+					"scrollboxinfo", compositeKey, method.getGenericReturnType());
+			if (!Objects.equals(currentValue, accountValue))
+			{
+				log.debug("Account-settings conflict detected for key '{}': RuneLite profile value='{}', account snapshot value='{}'",
+						key, currentValue, accountValue);
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	private String getWorldBucketDisplayName(String worldBucket)
+	{
+		if ("SHARED".equals(worldBucket))
+		{
+			return "Normal worlds";
+		}
+
+		return worldBucket.charAt(0) + worldBucket.substring(1).toLowerCase(Locale.ROOT).replace('_', ' ') + " worlds";
+	}
+
+	private void requestAccountSettingsActivation(long accountHash, String worldBucket)
+	{
+		if (!hasAccountSettingsSnapshot(worldBucket))
+		{
+			log.debug("Account-based settings enabled with no existing snapshot; creating one from the current RuneLite profile settings");
+			config.setAccountSettingsActivationPending(false);
+			saveCurrentSettingsForWorld(accountHash, worldBucket);
+			return;
+		}
+
+		if (!accountSettingsSnapshotDiffers(worldBucket))
+		{
+			log.debug("Existing account settings match the current RuneLite profile; loading and completing the snapshot without prompting");
+			config.setAccountSettingsActivationPending(false);
+			loadSettingsForWorld(accountHash, worldBucket);
+			saveCurrentSettingsForWorld(accountHash, worldBucket);
+			return;
+		}
+
+		showAccountSettingsConflictPrompt(accountHash, worldBucket);
+	}
+
+	private void showAccountSettingsConflictPrompt(long accountHash, String worldBucket)
+	{
+		if (accountSettingsChoiceOpen)
+		{
+			log.debug("Account-settings choice is already open; keeping activation pending for account={} and worldBucket='{}'",
+					accountHash, worldBucket);
+			return;
+		}
+
+		accountSettingsChoiceOpen = true;
+		final long requestedProfileId = activeRuneLiteProfileId;
+		final long requestedLifecycleGeneration = lifecycleGeneration;
+		Player localPlayer = client.getLocalPlayer();
+		final String accountName = localPlayer == null || localPlayer.getName() == null
+				? "this OSRS account"
+				: localPlayer.getName();
+		final String[] messageLines = {
+				"Different plugin settings already exist for " + accountName
+						+ " on " + getWorldBucketDisplayName(worldBucket) + ".",
+				"Which settings would you like to use?"
+		};
+		final String[] options = {
+				"Use OSRS account settings",
+				"Replace with current settings",
+				"Cancel"
+		};
+
+		log.debug("Opening account-settings conflict choice for profile={}, account={}, worldBucket='{}', lifecycleGeneration={}",
+				requestedProfileId, accountHash, worldBucket, requestedLifecycleGeneration);
+		SwingUtilities.invokeLater(() ->
+		{
+			final int choice;
+			try
+			{
+				choice = showAccountSettingsConflictDialog(messageLines, options);
+			}
+			catch (RuntimeException ex)
+			{
+				log.warn("Unable to show the account-settings conflict choice; activation will remain pending", ex);
+				accountSettingsChoiceOpen = false;
+				return;
+			}
+
+			clientThread.invokeLater(() -> resolveAccountSettingsConflict(
+					choice,
+					requestedProfileId,
+					requestedLifecycleGeneration,
+					accountHash,
+					worldBucket));
+		});
+	}
+
+	private int showAccountSettingsConflictDialog(String[] messageLines, String[] options)
+	{
+		final int[] choice = {JOptionPane.CLOSED_OPTION};
+		JDialog dialog = new JDialog((java.awt.Frame) null, "Scroll Box Info settings", true);
+		dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
+		dialog.setResizable(false);
+
+		JPanel content = new JPanel(new BorderLayout(12, 0));
+		content.setBorder(new EmptyBorder(14, 14, 14, 14));
+		Icon questionIcon = UIManager.getIcon("OptionPane.questionIcon");
+		if (questionIcon != null)
+		{
+			JLabel iconLabel = new JLabel(questionIcon);
+			iconLabel.setVerticalAlignment(SwingConstants.TOP);
+			content.add(iconLabel, BorderLayout.WEST);
+		}
+
+		JPanel body = new JPanel();
+		body.setLayout(new BoxLayout(body, BoxLayout.Y_AXIS));
+		for (int i = 0; i < messageLines.length; i++)
+		{
+			JLabel line = new JLabel(messageLines[i]);
+			line.setAlignmentX(Component.CENTER_ALIGNMENT);
+			line.setHorizontalAlignment(SwingConstants.CENTER);
+			line.setMaximumSize(new Dimension(Integer.MAX_VALUE, line.getPreferredSize().height));
+			body.add(line);
+			if (i < messageLines.length - 1)
+			{
+				body.add(Box.createVerticalStrut(16));
+			}
+		}
+		body.add(Box.createVerticalStrut(14));
+
+		JPanel buttons = new JPanel(new FlowLayout(FlowLayout.CENTER, 8, 0));
+		buttons.setAlignmentX(Component.CENTER_ALIGNMENT);
+		for (int i = 0; i < options.length; i++)
+		{
+			final int selectedChoice = i;
+			JButton button = new JButton(options[i]);
+			button.addActionListener(event ->
+			{
+				choice[0] = selectedChoice;
+				dialog.dispose();
+			});
+			buttons.add(button);
+			if (i == 0)
+			{
+				dialog.getRootPane().setDefaultButton(button);
+			}
+		}
+		body.add(buttons);
+		content.add(body, BorderLayout.CENTER);
+
+		dialog.setContentPane(content);
+		dialog.pack();
+		dialog.setLocationRelativeTo(null);
+		log.debug("Showing account-settings choice dialog at packed size {}x{}",
+				dialog.getWidth(), dialog.getHeight());
+		dialog.setVisible(true);
+		return choice[0];
+	}
+
+	private void resolveAccountSettingsConflict(
+			int choice,
+			long requestedProfileId,
+			long requestedLifecycleGeneration,
+			long accountHash,
+			String worldBucket)
+	{
+		accountSettingsChoiceOpen = false;
+
+		if (!pluginActive || requestedLifecycleGeneration != lifecycleGeneration)
+		{
+			log.debug("Ignoring account-settings choice because the plugin lifecycle changed: requestedGeneration={}, currentGeneration={}, pluginActive={}",
+					requestedLifecycleGeneration, lifecycleGeneration, pluginActive);
+			return;
+		}
+
+		if (requestedProfileId != activeRuneLiteProfileId)
+		{
+			log.debug("Ignoring stale account-settings choice because the RuneLite profile changed: requestedProfile={}, activeProfile={}",
+					requestedProfileId, activeRuneLiteProfileId);
+			retryPendingAccountSettingsActivation();
+			return;
+		}
+
+		if (!config.saveSettingsToOsrsAccount() || !config.accountSettingsActivationPending())
+		{
+			log.debug("Ignoring account-settings choice because activation is no longer pending: enabled={}, pending={}",
+					config.saveSettingsToOsrsAccount(), config.accountSettingsActivationPending());
+			return;
+		}
+
+		if (choice == 2 || choice == JOptionPane.CLOSED_OPTION)
+		{
+			log.debug("Account-settings activation canceled; disabling account storage for RuneLite profile {}",
+					activeRuneLiteProfileId);
+			config.setAccountSettingsActivationPending(false);
+			configManager.setConfiguration("scrollboxinfo", ACCOUNT_SETTINGS_CONFIG_KEY, false);
+			refreshVisibleAccountSettingsControls();
+			return;
+		}
+
+		if (client.getGameState() != GameState.LOGGED_IN
+				|| accountHash != lastAccountHash
+				|| !worldBucket.equals(lastWorldBucket))
+		{
+			log.debug("Deferring account-settings choice because the account/world context changed: requestedAccount={}, activeAccount={}, requestedWorld='{}', activeWorld='{}', gameState={}",
+					accountHash, lastAccountHash, worldBucket, lastWorldBucket, client.getGameState());
+			retryPendingAccountSettingsActivation();
+			return;
+		}
+
+		config.setAccountSettingsActivationPending(false);
+		if (choice == 0)
+		{
+			log.debug("Using the existing OSRS account settings for account={} and worldBucket='{}'", accountHash, worldBucket);
+			loadSettingsForWorld(accountHash, worldBucket);
+			refreshVisibleAccountSettingsControls();
+			saveCurrentSettingsForWorld(accountHash, worldBucket);
+		}
+		else if (choice == 1)
+		{
+			log.debug("Replacing the OSRS account settings with the current RuneLite profile settings for account={} and worldBucket='{}'",
+					accountHash, worldBucket);
+			saveCurrentSettingsForWorld(accountHash, worldBucket);
+		}
+	}
+
+	private void refreshVisibleAccountSettingsControls()
+	{
+		SwingUtilities.invokeLater(() ->
+		{
+			int refreshed = 0;
+			for (Window window : Window.getWindows())
+			{
+				if (window.isVisible())
+				{
+					refreshed += refreshAccountSettingsControlsIn(window, getVisibleConfigMethodsByName());
+				}
+			}
+
+			log.debug("Refreshed {} visible Scroll Box Info setting control(s) from the effective configuration", refreshed);
+		});
+	}
+
+	private Map<String, Deque<Method>> getVisibleConfigMethodsByName()
+	{
+		List<Method> methods = new ArrayList<>();
+		for (Method method : ScrollBoxInfoConfig.class.getMethods())
+		{
+			ConfigItem item = method.getAnnotation(ConfigItem.class);
+			if (item != null && !item.hidden() && method.getParameterCount() == 0)
+			{
+				methods.add(method);
+			}
+		}
+		methods.sort(Comparator.comparingInt(method -> method.getAnnotation(ConfigItem.class).position()));
+
+		Map<String, Deque<Method>> methodsByName = new HashMap<>();
+		for (Method method : methods)
+		{
+			String name = method.getAnnotation(ConfigItem.class).name();
+			methodsByName.computeIfAbsent(name, ignored -> new ArrayDeque<>()).add(method);
+		}
+		return methodsByName;
+	}
+
+	private int refreshAccountSettingsControlsIn(Container container, Map<String, Deque<Method>> methodsByName)
+	{
+		JLabel settingLabel = null;
+		Component settingControl = null;
+		for (Component component : container.getComponents())
+		{
+			if (component instanceof JLabel && methodsByName.containsKey(((JLabel) component).getText()))
+			{
+				settingLabel = (JLabel) component;
+			}
+			else if (component instanceof JCheckBox
+					|| component instanceof JComboBox
+					|| component instanceof ColorJButton)
+			{
+				settingControl = component;
+			}
+		}
+
+		int refreshed = 0;
+		if (settingLabel != null && settingControl != null)
+		{
+			Deque<Method> matchingMethods = methodsByName.get(settingLabel.getText());
+			Method method = matchingMethods == null ? null : matchingMethods.pollFirst();
+			if (method != null)
+			{
+				Object value = getCurrentSettingValue(method, method.getAnnotation(ConfigItem.class).keyName());
+				if (refreshAccountSettingsControl(settingControl, value))
+				{
+					refreshed++;
+				}
+			}
+		}
+
+		for (Component component : container.getComponents())
+		{
+			if (component instanceof Container)
+			{
+				refreshed += refreshAccountSettingsControlsIn((Container) component, methodsByName);
+			}
+		}
+		return refreshed;
+	}
+
+	private boolean refreshAccountSettingsControl(Component control, Object value)
+	{
+		if (control instanceof JCheckBox && value instanceof Boolean)
+		{
+			((JCheckBox) control).setSelected((Boolean) value);
+		}
+		else if (control instanceof JComboBox && value instanceof Enum)
+		{
+			((JComboBox<?>) control).setSelectedItem(value);
+		}
+		else if (control instanceof ColorJButton && value instanceof java.awt.Color)
+		{
+			java.awt.Color color = (java.awt.Color) value;
+			ColorJButton button = (ColorJButton) control;
+			button.setColor(color);
+			button.setText("#" + ColorUtil.colorToHexCode(color).toUpperCase(Locale.ROOT));
+		}
+		else
+		{
+			return false;
+		}
+
+		control.revalidate();
+		control.repaint();
+		return true;
+	}
+
+	private void retryPendingAccountSettingsActivation()
+	{
+		if (client.getGameState() == GameState.LOGGED_IN
+				&& config.saveSettingsToOsrsAccount()
+				&& config.accountSettingsActivationPending()
+				&& lastAccountHash != -1
+				&& lastWorldBucket != null
+				&& !lastWorldBucket.isEmpty())
+		{
+			requestAccountSettingsActivation(lastAccountHash, lastWorldBucket);
+		}
+	}
+
+	private void applyAccountSettingsForContext(long accountHash, String worldBucket)
+	{
+		if (!config.saveSettingsToOsrsAccount())
+		{
+			return;
+		}
+
+		if (config.accountSettingsActivationPending())
+		{
+			log.debug("Applying queued account-settings activation to account={} and worldBucket='{}'",
+					accountHash, worldBucket);
+			requestAccountSettingsActivation(accountHash, worldBucket);
+		}
+		else
+		{
+			loadSettingsForWorld(accountHash, worldBucket);
+		}
+	}
+
+	private void loadSettingsForWorld(long accountHash, String worldBucket)
+	{
+		if (!config.saveSettingsToOsrsAccount())
+		{
+			log.debug("Account-based settings are disabled; keeping settings from RuneLite profile {}",
+					activeRuneLiteProfileId);
+			return;
+		}
+
+		int restored = 0;
+
+		log.debug("=== BEGIN LOADING SETTINGS for worldBucket='{}' (accountHash={}) ===", worldBucket, accountHash);
+
+		restoringAccountSettings = true;
+		try
+		{
+			for (Method method : ScrollBoxInfoConfig.class.getMethods())
+			{
+				ConfigItem item = method.getAnnotation(ConfigItem.class);
+				if (item == null || method.getParameterCount() != 0)
+				{
+					continue;
+				}
+
+				String key = item.keyName();
+				if (isAccountSnapshotExcludedKey(key))
+				{
+					log.debug("Skipping ignored key '{}' while loading snapshot", key);
+					continue;
+				}
+
+				String compositeKey = "settings_" + worldBucket + "_" + key;
+				String storedValue = configManager.getRSProfileConfiguration("scrollboxinfo", compositeKey, String.class);
+				if (storedValue == null)
+				{
+					log.debug("NO SNAPSHOT for '{}'", compositeKey);
+					continue;
+				}
+
+				configManager.setConfiguration("scrollboxinfo", key, storedValue);
+				log.debug("Restored [{}] = '{}' from '{}'", key, storedValue, compositeKey);
+				restored++;
+			}
+		}
+		finally
+		{
+			restoringAccountSettings = false;
 		}
 
 		log.debug("=== END LOADING SETTINGS for worldBucket='{}' - {} keys restored. ===", worldBucket, restored);
@@ -640,8 +1260,21 @@ public class ScrollBoxInfoPlugin extends Plugin
 	@Override
 	protected void startUp() throws Exception
 	{
+		synchronized (lifecycleLock)
+		{
+			pluginActive = true;
+			lifecycleGeneration++;
+			log.debug("Starting plugin lifecycle generation {}", lifecycleGeneration);
+		}
+		if (configManager.getProfile() != null)
+		{
+			activeRuneLiteProfileId = configManager.getProfile().getId();
+			log.debug("Initialized active RuneLite profile ID to {}", activeRuneLiteProfileId);
+		}
+		resetContainerSnapshots("plugin startup");
 		loadBankCountsFromConfig();
 		loadTotalCountsFromConfig();
+		loadBankScrollFlagsFromConfig();
 		overlayManager.add(clueWidgetItemOverlay);
 		removeLegacyKeys();
 		//cleanupScrollboxinfoKeys(false);
@@ -650,6 +1283,12 @@ public class ScrollBoxInfoPlugin extends Plugin
 	@Override
 	protected void shutDown() throws Exception
 	{
+		synchronized (lifecycleLock)
+		{
+			pluginActive = false;
+			lifecycleGeneration++;
+			log.debug("Invalidated plugin lifecycle during shutdown; new generation={}", lifecycleGeneration);
+		}
 		toaChestTracker.reset("plugin shutdown");
 		removeAllInfoboxes();
 		overlayManager.remove(clueWidgetItemOverlay);
@@ -670,22 +1309,28 @@ public class ScrollBoxInfoPlugin extends Plugin
 	@Subscribe
 	public void onProfileChanged(ProfileChanged event)
 	{
-		refreshInfoboxes();
-	}
-
-	private void refreshInfoboxes() {
+		long previousProfileId = activeRuneLiteProfileId;
+		activeRuneLiteProfileId = configManager.getProfile() == null
+				? -1
+				: configManager.getProfile().getId();
+		log.debug("RuneLite profile changed: {} -> {}; accountSettingsEnabled={}",
+				previousProfileId, activeRuneLiteProfileId, config.saveSettingsToOsrsAccount());
+		resetContainerSnapshots("RuneLite profile changed");
 		removeAllInfoboxes();
-
-		clientThread.invokeLater(() ->
+		invokeLaterForCurrentLifecycle("reload state after RuneLite profile changed", () ->
 		{
+			if (client.getGameState() == GameState.LOGGED_IN
+					&& lastAccountHash != -1
+					&& lastWorldBucket != null
+					&& !lastWorldBucket.isEmpty())
+			{
+				applyAccountSettingsForContext(lastAccountHash, lastWorldBucket);
+			}
+
 			loadBankCountsFromConfig();
 			loadTotalCountsFromConfig();
-			for (ClueTier tier : ClueTier.values())
-			{
-				int count = clueCounter.getClueCounts(tier);
-				int cap = StackLimitCalculator.getStackLimit(tier, client);
-				checkAndDisplayInfobox(tier, count, cap);
-			}
+			loadBankScrollFlagsFromConfig();
+			refreshInfoboxesNow("RuneLite profile changed");
 		});
 	}
 
@@ -694,18 +1339,56 @@ public class ScrollBoxInfoPlugin extends Plugin
 	{
 		if (StackLimitCalculator.SCROLL_VARBITS.contains(varbitChanged.getVarbitId()))
 		{
-			refreshInfoboxes();
+			queueInfoboxRefresh("scroll-case varbit changed: " + varbitChanged.getVarbitId(), false);
 		}
 	}
 
 	@Subscribe
 	public void onConfigChanged(ConfigChanged event)
 	{
-		if (!event.getGroup().equals("scrollboxinfo"))
+		if (!event.getGroup().equals("scrollboxinfo") || event.getProfile() != null)
 			return;
 
+		long currentRuneLiteProfileId = configManager.getProfile() == null
+				? -1
+				: configManager.getProfile().getId();
+		boolean runeLiteProfileSwitchInProgress = activeRuneLiteProfileId != -1
+				&& currentRuneLiteProfileId != -1
+				&& currentRuneLiteProfileId != activeRuneLiteProfileId;
 		GameState state = client.getGameState();
-		if (state == GameState.LOGGED_IN)
+
+		if (ACCOUNT_SETTINGS_CONFIG_KEY.equals(event.getKey()))
+		{
+			if (runeLiteProfileSwitchInProgress)
+			{
+				log.debug("Deferring account-settings toggle handling until RuneLite profile switch completes: {} -> {}",
+						activeRuneLiteProfileId, currentRuneLiteProfileId);
+			}
+			else if (config.saveSettingsToOsrsAccount())
+			{
+				if (state == GameState.LOGGED_IN && lastAccountHash != -1 && !lastWorldBucket.isEmpty())
+				{
+					config.setAccountSettingsActivationPending(true);
+					requestAccountSettingsActivation(lastAccountHash, lastWorldBucket);
+				}
+				else
+				{
+					config.setAccountSettingsActivationPending(true);
+					log.debug("Account-based settings enabled while no OSRS account is active; queued activation for the next account context");
+				}
+			}
+			else
+			{
+				config.setAccountSettingsActivationPending(false);
+				log.debug("Account-based settings disabled; settings will remain managed by RuneLite profile {}",
+						currentRuneLiteProfileId);
+			}
+		}
+		else if (state == GameState.LOGGED_IN
+				&& config.saveSettingsToOsrsAccount()
+				&& !config.accountSettingsActivationPending()
+				&& !restoringAccountSettings
+				&& !runeLiteProfileSwitchInProgress)
 		{
 			if (lastAccountHash != -1 && lastWorldBucket != null && !lastWorldBucket.isEmpty())
 			{
@@ -715,6 +1398,11 @@ public class ScrollBoxInfoPlugin extends Plugin
 			{
 				log.debug("onConfigChanged: logged in but no lastAccountHash/lastWorldBucket available; skipping save for key '{}'", event.getKey());
 			}
+		}
+		else if (runeLiteProfileSwitchInProgress && config.saveSettingsToOsrsAccount())
+		{
+			log.debug("Skipping account snapshot for key '{}' while RuneLite profile changes from {} to {}",
+					event.getKey(), activeRuneLiteProfileId, currentRuneLiteProfileId);
 		}
 
 		if (event.getKey().equals("markFullStack") && !config.markFullStack())
@@ -730,20 +1418,12 @@ public class ScrollBoxInfoPlugin extends Plugin
 				|| event.getKey().equals("showEliteInfobox")
 				|| event.getKey().equals("showMasterInfobox"))
 		{
-			clientThread.invokeLater(() ->
-			{
-				for (ClueTier tier : ClueTier.values())
-				{
-					int count = clueCounter.getClueCounts(tier);
-					int cap = StackLimitCalculator.getStackLimit(tier, client);
-					checkAndDisplayInfobox(tier, count, cap);
-				}
-			});
+			queueInfoboxRefresh("infobox configuration changed: " + event.getKey(), false);
 		}
 	}
 
-	// TODO: Handle the case of modifying config settings while logged out. Right now, they won't save anywhere
-	//  and the changes will be overwritten once the user logs in.
+	// TODO: Decide whether account-based settings changed while logged out should be staged for the next account.
+	// RuneLite saves them to the active RuneLite profile, but there is no reliable OSRS profile to snapshot until login.
 	@Subscribe
 	public void onGameStateChanged(GameStateChanged event)
 	{
@@ -778,22 +1458,19 @@ public class ScrollBoxInfoPlugin extends Plugin
 
 			lastAccountHash = currentAccountHash;
 			lastWorldBucket = currentWorldBucket;
+			resetContainerSnapshots("account or world changed");
 
 			log.debug("Detected account or world change. Account: {}, WorldBucket: {}", currentAccountHash, currentWorldBucket);
 
-			clientThread.invokeLater(() ->
+			invokeLaterForCurrentLifecycle("load account/world state after login", () ->
 			{
-				loadSettingsForWorld(currentAccountHash, currentWorldBucket);
+				applyAccountSettingsForContext(currentAccountHash, currentWorldBucket);
 				showChangelogIfNeeded();
 				loadBankCountsFromConfig();
 				loadTotalCountsFromConfig();
+				loadBankScrollFlagsFromConfig();
 				removeLegacyKeys();
-				for (ClueTier tier : ClueTier.values())
-				{
-					int count = clueCounter.getClueCounts(tier);
-					int cap = StackLimitCalculator.getStackLimit(tier, client);
-					checkAndDisplayInfobox(tier, count, cap);
-				}
+				refreshInfoboxesNow("account or world changed after login");
 			});
 		}
 		else if (state == GameState.LOGIN_SCREEN)
@@ -807,6 +1484,7 @@ public class ScrollBoxInfoPlugin extends Plugin
 
 			lastAccountHash = -1;
 			lastWorldBucket = "";
+			resetContainerSnapshots("login screen");
 		}
 	}
 
@@ -854,13 +1532,68 @@ public class ScrollBoxInfoPlugin extends Plugin
 	{
 		toaChestTracker.onItemContainerChanged(event).ifPresent(this::applyToaBankResult);
 
-		ItemContainer inventoryContainer = client.getItemContainer(InventoryID.INVENTORY);
-		ItemContainer bankContainer = client.getItemContainer(InventoryID.BANK);
+		int containerId = event.getContainerId();
+		if (containerId != InventoryID.INV && containerId != InventoryID.BANK)
+		{
+			recentlyPickedUp.clear();
+			recentlyDropped.clear();
+			return;
+		}
+
+		ItemContainer inventoryContainer = containerId == InventoryID.INV
+				? event.getItemContainer()
+				: client.getItemContainer(InventoryID.INV);
+		ItemContainer bankContainer = containerId == InventoryID.BANK
+				? event.getItemContainer()
+				: client.getItemContainer(InventoryID.BANK);
+		Map<ClueTier, ClueCounts> inventoryCounts = clueCounter.getClueCounts(inventoryContainer);
+		Map<ClueTier, ClueCounts> bankCounts = bankContainer == null
+				? Collections.emptyMap()
+				: clueCounter.getClueCounts(bankContainer);
+		EnumSet<ClueTier> changedTiers = EnumSet.noneOf(ClueTier.class);
 
 		for (ClueTier tier : ClueTier.values())
 		{
-			ClueCounts inventory = clueCounter.getClueCounts(tier, inventoryContainer);
-			ClueCounts bank = clueCounter.getClueCounts(tier, bankContainer);
+			ClueCounts inventory = inventoryCounts.get(tier);
+			ClueCounts previousInventory = new ClueCounts(
+					previousInventoryScrollBoxCount.getOrDefault(tier, 0),
+					previousInventoryClueScrollState.getOrDefault(tier, false),
+					previousInventoryChallengeScrollState.getOrDefault(tier, false)
+			);
+			if (!inventorySnapshotInitialized || !inventory.equals(previousInventory))
+			{
+				changedTiers.add(tier);
+			}
+
+			if (bankContainer != null)
+			{
+				ClueCounts bank = bankCounts.get(tier);
+				ClueCounts previousBank = new ClueCounts(
+						previousBankScrollBoxCount.getOrDefault(tier, 0),
+						previousBankClueScrollState.getOrDefault(tier, false),
+						previousBankChallengeScrollState.getOrDefault(tier, false)
+				);
+				if (!bankSnapshotInitialized || !bank.equals(previousBank))
+				{
+					changedTiers.add(tier);
+				}
+			}
+		}
+
+		if (changedTiers.isEmpty())
+		{
+			recentlyPickedUp.clear();
+			recentlyDropped.clear();
+			return;
+		}
+
+		log.debug("Reconciling clue state after container {} changed; tiers={}, bankAuthoritative={}",
+				containerId, changedTiers, bankContainer != null);
+
+		for (ClueTier tier : changedTiers)
+		{
+			ClueCounts inventory = inventoryCounts.get(tier);
+			ClueCounts bank = bankCounts.get(tier);
 
 			boolean clueEnteredInv = inventory.hasClueScroll() && !previousInventoryClueScrollState.getOrDefault(tier, false);
 			boolean clueLeftInv = !inventory.hasClueScroll() && previousInventoryClueScrollState.getOrDefault(tier, false);
@@ -891,17 +1624,9 @@ public class ScrollBoxInfoPlugin extends Plugin
 				if (bankedChallengeScroll && bankedClueScroll)
 					bankCount -= 1;
 
-				if (bankedChallengeScroll || bankedClueScroll)
-				{
-					saveBankScrollFlagToConfig(tier, true);
-				}
-				if (!bankedChallengeScroll && !bankedClueScroll)
-				{
-					saveBankScrollFlagToConfig(tier, false);
-				}
-
-				clueCountStorage.setBankCount(tier, bankCount);
-				saveBankCountToConfig(tier, bankCount);
+				updateBankScrollFlag(tier, bankedChallengeScroll || bankedClueScroll,
+						"authoritative bank container reconciliation");
+				updateBankCount(tier, bankCount, "authoritative bank container reconciliation");
 				// TODO: handle the case of depositing/withdrawing a clue item and picking up/dropping a clue item in the same tick
 			} else if (bankWasOpenLastTick || depositBoxIsOpen || depositBoxWasOpenLastTick) {
 				int currentCount = inventory.scrollBoxCount();
@@ -930,25 +1655,19 @@ public class ScrollBoxInfoPlugin extends Plugin
 						bankedChallengeScroll = true;
 					}
 
-					if (bankedChallengeScroll || bankedClueScroll)
-					{
-						saveBankScrollFlagToConfig(tier, true);
-					}
-					if (!bankedChallengeScroll && !bankedClueScroll)
-					{
-						saveBankScrollFlagToConfig(tier, false);
-					}
+					updateBankScrollFlag(tier, bankedChallengeScroll || bankedClueScroll,
+							"bank/deposit inventory delta reconciliation");
 
 					int assumedBankCount = assumedBankedScrollBoxCount;
 					if (bankedChallengeScroll || bankedClueScroll)
 						assumedBankCount += 1;
 
-					clueCountStorage.setBankCount(tier, assumedBankCount);
-					saveBankCountToConfig(tier, assumedBankCount);
+					updateBankCount(tier, assumedBankCount,
+							"bank/deposit inventory delta reconciliation");
 				}
 			}
 
-			boolean hasScrollInBank = loadBankScrollFlagFromConfig(tier);
+			boolean hasScrollInBank = bankScrollFlags.getOrDefault(tier, false);
 
 			count += clueCountStorage.getBankCount(tier);
 
@@ -960,8 +1679,7 @@ public class ScrollBoxInfoPlugin extends Plugin
 				//log.info("inventory.hasClueScroll: {}, inventory.hasChallengeScroll: {}", inventory.hasClueScroll(), inventory.hasChallengeScroll());
 				//log.info("bankedClueScroll: {}, bankedChallengeScroll: {}, hasScrollInBank: {}", bankedClueScroll, bankedChallengeScroll, hasScrollInBank);
 			}
-			clueCountStorage.setCount(tier, count);
-			saveTotalCountToConfig(tier, count);
+			updateTotalCount(tier, count, "clue container reconciliation");
 
 			int cap = StackLimitCalculator.getStackLimit(tier, client);
 
@@ -992,6 +1710,11 @@ public class ScrollBoxInfoPlugin extends Plugin
 			previousInventoryChallengeScrollState.put(tier, inventory.hasChallengeScroll());
 			previousTotalClueCounts.put(tier, clueCountStorage.getCount(tier));
 		}
+		inventorySnapshotInitialized = true;
+		if (bankContainer != null)
+		{
+			bankSnapshotInitialized = true;
+		}
 		recentlyPickedUp.clear();
 		recentlyDropped.clear();
 	}
@@ -1011,7 +1734,7 @@ public class ScrollBoxInfoPlugin extends Plugin
 			String confirmationSource)
 	{
 		boolean bankScrollAlreadyRepresented = previousBankClueScrollState.getOrDefault(ClueTier.ELITE, false)
-				|| loadBankScrollFlagFromConfig(ClueTier.ELITE);
+				|| bankScrollFlags.getOrDefault(ClueTier.ELITE, false);
 		int bankedEliteClueIncrement = bankedEliteClueScroll && !bankScrollAlreadyRepresented ? 1 : 0;
 		int totalBankCountIncrement = bankedEliteScrollBoxCount + bankedEliteClueIncrement;
 		log.debug("Applying ToA elite bank result from '{}': scrollBoxes={}, clueScroll={}, bankScrollAlreadyRepresented={}, clueIncrement={}, totalIncrement={}",
@@ -1021,12 +1744,10 @@ public class ScrollBoxInfoPlugin extends Plugin
 		if (totalBankCountIncrement > 0)
 		{
 			int updatedBankCount = clueCountStorage.getBankCount(ClueTier.ELITE) + totalBankCountIncrement;
-			clueCountStorage.setBankCount(ClueTier.ELITE, updatedBankCount);
-			saveBankCountToConfig(ClueTier.ELITE, updatedBankCount);
+			updateBankCount(ClueTier.ELITE, updatedBankCount, "ToA Bank-all: " + confirmationSource);
 
 			int updatedTotalCount = clueCountStorage.getCount(ClueTier.ELITE) + totalBankCountIncrement;
-			clueCountStorage.setCount(ClueTier.ELITE, updatedTotalCount);
-			saveTotalCountToConfig(ClueTier.ELITE, updatedTotalCount);
+			updateTotalCount(ClueTier.ELITE, updatedTotalCount, "ToA Bank-all: " + confirmationSource);
 			previousTotalClueCounts.put(ClueTier.ELITE, updatedTotalCount);
 			int eliteCap = StackLimitCalculator.getStackLimit(ClueTier.ELITE, client);
 			if (config.showFullStackInfobox())
@@ -1049,7 +1770,7 @@ public class ScrollBoxInfoPlugin extends Plugin
 		if (bankedEliteClueScroll)
 		{
 			previousBankClueScrollState.put(ClueTier.ELITE, true);
-			saveBankScrollFlagToConfig(ClueTier.ELITE, true);
+			updateBankScrollFlag(ClueTier.ELITE, true, "ToA Bank-all: " + confirmationSource);
 			log.debug("Recorded ToA elite clue scroll in bank state from '{}'; countIncremented={}",
 					confirmationSource, bankedEliteClueIncrement == 1);
 		}
