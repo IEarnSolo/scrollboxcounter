@@ -8,3 +8,6 @@ nbactions.xml
 nb-configuration.xml
 nbproject/
 /style.xml
+/docs/
+/local-scripts/
+/.run/
