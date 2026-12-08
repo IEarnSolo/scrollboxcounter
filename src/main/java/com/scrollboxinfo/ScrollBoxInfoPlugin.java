@@ -14,7 +14,7 @@ import net.runelite.api.events.*;
 import net.runelite.api.widgets.ComponentID;
 import net.runelite.api.widgets.Widget;
 import net.runelite.client.callback.ClientThread;
-import net.runelite.client.config.ConfigItem;
+import net.runelite.client.config.ConfigItemDescriptor;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ClientShutdown;
@@ -43,7 +43,6 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.Deque;
 import java.util.*;
@@ -93,9 +92,7 @@ public class ScrollBoxInfoPlugin extends Plugin
 	private static final String PLUGIN_VERSION = "1.3.1";
 	private static final String CHANGELOG_RESOURCE = "/changelog.md";
 	private boolean changelogShownThisSession = false;
-	private static final String IGNORE_CONFIG_KEY = "lastSeenChangelogVersion";
 	private static final String ACCOUNT_SETTINGS_CONFIG_KEY = "saveSettingsToOsrsAccount";
-	private static final String ACCOUNT_SETTINGS_PENDING_KEY = "accountSettingsActivationPending";
 	private final Map<ClueTier, Integer> previousInventoryScrollBoxCount = new HashMap<>();
 	private final Map<ClueTier, Boolean> previousInventoryClueScrollState = new HashMap<>();
 	private final Map<ClueTier, Boolean> previousInventoryChallengeScrollState = new HashMap<>();
@@ -567,19 +564,20 @@ public class ScrollBoxInfoPlugin extends Plugin
 		}
 
 		final String group = "scrollboxinfo";
-		// If a single key changed, only save that one (unless it's the ignored key)
+		// If a single registered snapshot key changed, only save that one.
 		if (changedKey != null)
 		{
-			if (isAccountSnapshotExcludedKey(changedKey))
+			AccountSetting<?> setting = AccountSettingsRegistry.getByKey(changedKey);
+			if (setting == null || !setting.isIncludedInSnapshot())
 			{
-				log.debug("Skipping RS-profile save for ignored key '{}'", changedKey);
+				log.debug("Skipping account snapshot save for unregistered or excluded key '{}'", changedKey);
 				return;
 			}
 
-			Object value = getCurrentSettingValue(changedKey);
+			Object value = setting.getValue(config);
 			if (value == null)
 			{
-				log.debug("SKIP saving changed key '{}': no readable config value", changedKey);
+				log.debug("Skipping account snapshot save for key '{}': registered getter returned null", changedKey);
 				return;
 			}
 
@@ -592,25 +590,13 @@ public class ScrollBoxInfoPlugin extends Plugin
 		int saved = 0;
 		log.debug("=== BEGIN SAVING SETTINGS for worldBucket='{}' (accountHash={}) ===", worldBucket, accountHash);
 
-		for (Method method : ScrollBoxInfoConfig.class.getMethods())
+		for (AccountSetting<?> setting : AccountSettingsRegistry.getSnapshotSettings())
 		{
-			ConfigItem item = method.getAnnotation(ConfigItem.class);
-			if (item == null || method.getParameterCount() != 0)
-			{
-				continue;
-			}
-
-			String key = item.keyName();
-			if (isAccountSnapshotExcludedKey(key))
-			{
-				log.debug("Skipping ignored key '{}' while saving snapshot", key);
-				continue;
-			}
-
-			Object value = getCurrentSettingValue(method, key);
+			String key = setting.getKey();
+			Object value = setting.getValue(config);
 			if (value == null)
 			{
-				log.debug("SKIP: '{}' has no readable config value.", key);
+				log.debug("Skipping account snapshot key '{}': registered getter returned null", key);
 				continue;
 			}
 
@@ -623,58 +609,11 @@ public class ScrollBoxInfoPlugin extends Plugin
 		log.debug("=== END SAVING SETTINGS for worldBucket='{}' - {} keys saved. ===", worldBucket, saved);
 	}
 
-	private Object getCurrentSettingValue(String key)
-	{
-		for (Method method : ScrollBoxInfoConfig.class.getMethods())
-		{
-			ConfigItem item = method.getAnnotation(ConfigItem.class);
-			if (item != null && method.getParameterCount() == 0 && item.keyName().equals(key))
-			{
-				return getCurrentSettingValue(method, key);
-			}
-		}
-
-		log.debug("No config getter found for key '{}'", key);
-		return null;
-	}
-
-	private boolean isAccountSnapshotExcludedKey(String key)
-	{
-		return IGNORE_CONFIG_KEY.equals(key)
-				|| ACCOUNT_SETTINGS_CONFIG_KEY.equals(key)
-				|| ACCOUNT_SETTINGS_PENDING_KEY.equals(key);
-	}
-
-	private Object getCurrentSettingValue(Method method, String key)
-	{
-		try
-		{
-			return method.invoke(config);
-		}
-		catch (ReflectiveOperationException ex)
-		{
-			log.warn("Unable to read current config value for key '{}'", key, ex);
-			return null;
-		}
-	}
-
 	private boolean hasAccountSettingsSnapshot(String worldBucket)
 	{
-		for (Method method : ScrollBoxInfoConfig.class.getMethods())
+		for (AccountSetting<?> setting : AccountSettingsRegistry.getSnapshotSettings())
 		{
-			ConfigItem item = method.getAnnotation(ConfigItem.class);
-			if (item == null || method.getParameterCount() != 0)
-			{
-				continue;
-			}
-
-			String key = item.keyName();
-			if (isAccountSnapshotExcludedKey(key))
-			{
-				continue;
-			}
-
-			String compositeKey = "settings_" + worldBucket + "_" + key;
+			String compositeKey = "settings_" + worldBucket + "_" + setting.getKey();
 			if (configManager.getRSProfileConfiguration("scrollboxinfo", compositeKey) != null)
 			{
 				return true;
@@ -686,29 +625,17 @@ public class ScrollBoxInfoPlugin extends Plugin
 
 	private boolean accountSettingsSnapshotDiffers(String worldBucket)
 	{
-		for (Method method : ScrollBoxInfoConfig.class.getMethods())
+		for (AccountSetting<?> setting : AccountSettingsRegistry.getSnapshotSettings())
 		{
-			ConfigItem item = method.getAnnotation(ConfigItem.class);
-			if (item == null || method.getParameterCount() != 0)
-			{
-				continue;
-			}
-
-			String key = item.keyName();
-			if (isAccountSnapshotExcludedKey(key))
-			{
-				continue;
-			}
-
+			String key = setting.getKey();
 			String compositeKey = "settings_" + worldBucket + "_" + key;
 			if (configManager.getRSProfileConfiguration("scrollboxinfo", compositeKey) == null)
 			{
 				continue;
 			}
 
-			Object currentValue = getCurrentSettingValue(method, key);
-			Object accountValue = configManager.getRSProfileConfiguration(
-					"scrollboxinfo", compositeKey, method.getGenericReturnType());
+			Object currentValue = setting.getValue(config);
+			Object accountValue = getStoredAccountSettingValue(setting, compositeKey);
 			if (!Objects.equals(currentValue, accountValue))
 			{
 				log.debug("Account-settings conflict detected for key '{}': RuneLite profile value='{}', account snapshot value='{}'",
@@ -718,6 +645,11 @@ public class ScrollBoxInfoPlugin extends Plugin
 		}
 
 		return false;
+	}
+
+	private <T> T getStoredAccountSettingValue(AccountSetting<T> setting, String compositeKey)
+	{
+		return configManager.getRSProfileConfiguration("scrollboxinfo", compositeKey, setting.getType());
 	}
 
 	private String getWorldBucketDisplayName(String worldBucket)
@@ -942,7 +874,7 @@ public class ScrollBoxInfoPlugin extends Plugin
 			{
 				if (window.isVisible())
 				{
-					refreshed += refreshAccountSettingsControlsIn(window, getVisibleConfigMethodsByName());
+					refreshed += refreshAccountSettingsControlsIn(window, getVisibleAccountSettingsByName());
 				}
 			}
 
@@ -950,35 +882,70 @@ public class ScrollBoxInfoPlugin extends Plugin
 		});
 	}
 
-	private Map<String, Deque<Method>> getVisibleConfigMethodsByName()
+	private Map<String, Deque<AccountSetting<?>>> getVisibleAccountSettingsByName()
 	{
-		List<Method> methods = new ArrayList<>();
-		for (Method method : ScrollBoxInfoConfig.class.getMethods())
+		Map<String, Deque<AccountSetting<?>>> settingsByName = new HashMap<>();
+		for (ConfigItemDescriptor descriptor : configManager.getConfigDescriptor(config).getItems())
 		{
-			ConfigItem item = method.getAnnotation(ConfigItem.class);
-			if (item != null && !item.hidden() && method.getParameterCount() == 0)
+			if (descriptor.getItem().hidden())
 			{
-				methods.add(method);
+				continue;
 			}
-		}
-		methods.sort(Comparator.comparingInt(method -> method.getAnnotation(ConfigItem.class).position()));
 
-		Map<String, Deque<Method>> methodsByName = new HashMap<>();
-		for (Method method : methods)
-		{
-			String name = method.getAnnotation(ConfigItem.class).name();
-			methodsByName.computeIfAbsent(name, ignored -> new ArrayDeque<>()).add(method);
+			AccountSetting<?> setting = AccountSettingsRegistry.getByKey(descriptor.getItem().keyName());
+			if (setting == null)
+			{
+				log.warn("Visible config key '{}' is missing from the account-settings registry; its open-panel control cannot be synchronized",
+						descriptor.getItem().keyName());
+				continue;
+			}
+
+			settingsByName.computeIfAbsent(descriptor.getItem().name(), ignored -> new ArrayDeque<>()).add(setting);
 		}
-		return methodsByName;
+		return settingsByName;
 	}
 
-	private int refreshAccountSettingsControlsIn(Container container, Map<String, Deque<Method>> methodsByName)
+	private void validateAccountSettingsRegistry()
+	{
+		Set<String> visibleConfigKeys = new TreeSet<>();
+		for (ConfigItemDescriptor descriptor : configManager.getConfigDescriptor(config).getItems())
+		{
+			if (!descriptor.getItem().hidden())
+			{
+				visibleConfigKeys.add(descriptor.getItem().keyName());
+			}
+		}
+
+		Set<String> registeredKeys = new TreeSet<>();
+		for (AccountSetting<?> setting : AccountSettingsRegistry.getVisibleSettings())
+		{
+			registeredKeys.add(setting.getKey());
+		}
+
+		Set<String> missingKeys = new TreeSet<>(visibleConfigKeys);
+		missingKeys.removeAll(registeredKeys);
+		Set<String> obsoleteKeys = new TreeSet<>(registeredKeys);
+		obsoleteKeys.removeAll(visibleConfigKeys);
+		if (!missingKeys.isEmpty() || !obsoleteKeys.isEmpty())
+		{
+			log.warn("Account-settings registry differs from visible config: missingKeys={}, obsoleteKeys={}",
+					missingKeys, obsoleteKeys);
+			return;
+		}
+
+		log.debug("Validated account-settings registry: visibleSettings={}, snapshotSettings={}",
+				registeredKeys.size(), AccountSettingsRegistry.getSnapshotSettings().size());
+	}
+
+	private int refreshAccountSettingsControlsIn(
+			Container container,
+			Map<String, Deque<AccountSetting<?>>> settingsByName)
 	{
 		JLabel settingLabel = null;
 		Component settingControl = null;
 		for (Component component : container.getComponents())
 		{
-			if (component instanceof JLabel && methodsByName.containsKey(((JLabel) component).getText()))
+			if (component instanceof JLabel && settingsByName.containsKey(((JLabel) component).getText()))
 			{
 				settingLabel = (JLabel) component;
 			}
@@ -993,11 +960,11 @@ public class ScrollBoxInfoPlugin extends Plugin
 		int refreshed = 0;
 		if (settingLabel != null && settingControl != null)
 		{
-			Deque<Method> matchingMethods = methodsByName.get(settingLabel.getText());
-			Method method = matchingMethods == null ? null : matchingMethods.pollFirst();
-			if (method != null)
+			Deque<AccountSetting<?>> matchingSettings = settingsByName.get(settingLabel.getText());
+			AccountSetting<?> setting = matchingSettings == null ? null : matchingSettings.pollFirst();
+			if (setting != null)
 			{
-				Object value = getCurrentSettingValue(method, method.getAnnotation(ConfigItem.class).keyName());
+				Object value = setting.getValue(config);
 				if (refreshAccountSettingsControl(settingControl, value))
 				{
 					refreshed++;
@@ -1009,7 +976,7 @@ public class ScrollBoxInfoPlugin extends Plugin
 		{
 			if (component instanceof Container)
 			{
-				refreshed += refreshAccountSettingsControlsIn((Container) component, methodsByName);
+				refreshed += refreshAccountSettingsControlsIn((Container) component, settingsByName);
 			}
 		}
 		return refreshed;
@@ -1090,21 +1057,9 @@ public class ScrollBoxInfoPlugin extends Plugin
 		restoringAccountSettings = true;
 		try
 		{
-			for (Method method : ScrollBoxInfoConfig.class.getMethods())
+			for (AccountSetting<?> setting : AccountSettingsRegistry.getSnapshotSettings())
 			{
-				ConfigItem item = method.getAnnotation(ConfigItem.class);
-				if (item == null || method.getParameterCount() != 0)
-				{
-					continue;
-				}
-
-				String key = item.keyName();
-				if (isAccountSnapshotExcludedKey(key))
-				{
-					log.debug("Skipping ignored key '{}' while loading snapshot", key);
-					continue;
-				}
-
+				String key = setting.getKey();
 				String compositeKey = "settings_" + worldBucket + "_" + key;
 				String storedValue = configManager.getRSProfileConfiguration("scrollboxinfo", compositeKey, String.class);
 				if (storedValue == null)
@@ -1271,6 +1226,7 @@ public class ScrollBoxInfoPlugin extends Plugin
 			activeRuneLiteProfileId = configManager.getProfile().getId();
 			log.debug("Initialized active RuneLite profile ID to {}", activeRuneLiteProfileId);
 		}
+		validateAccountSettingsRegistry();
 		resetContainerSnapshots("plugin startup");
 		loadBankCountsFromConfig();
 		loadTotalCountsFromConfig();
